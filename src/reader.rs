@@ -12,9 +12,122 @@ use futures_util::ready;
 use futures_util::stream::Stream;
 use pin_project_lite::pin_project;
 use tokio::fs::{metadata, File};
-use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncSeek, AsyncSeekExt, BufReader};
 
-type LineReader = Lines<BufReader<File>>;
+#[derive(Debug)]
+enum LineState {
+    Reading,
+    SeekingToVerify,
+    Verifying { matched: usize },
+    Restarting,
+}
+
+#[derive(Debug)]
+struct LineReader {
+    reader: BufReader<File>,
+    buffer: Vec<u8>,
+    line_start: u64,
+    furthest_position: u64,
+    state: LineState,
+    verify_on_completion: bool,
+}
+
+impl LineReader {
+    fn new(reader: File, position: u64) -> Self {
+        LineReader {
+            reader: BufReader::new(reader),
+            buffer: Vec::new(),
+            line_start: position,
+            furthest_position: position,
+            state: LineState::Reading,
+            verify_on_completion: false,
+        }
+    }
+
+    fn poll_next_line(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<io::Result<Option<String>>> {
+        loop {
+            match self.state {
+                LineState::Reading => {
+                    let available = match Pin::new(&mut self.reader).poll_fill_buf(cx) {
+                        task::Poll::Pending => {
+                            self.verify_on_completion |= !self.buffer.is_empty();
+                            return task::Poll::Pending;
+                        }
+                        task::Poll::Ready(result) => result?,
+                    };
+                    if available.is_empty() {
+                        self.verify_on_completion |= !self.buffer.is_empty();
+                        return task::Poll::Ready(Ok(None));
+                    }
+
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let consume_len = newline.map_or(available.len(), |pos| pos + 1);
+                    self.buffer.extend_from_slice(&available[..consume_len]);
+                    Pin::new(&mut self.reader).consume(consume_len);
+                    let position = self.line_start + self.buffer.len() as u64;
+                    self.furthest_position = self.furthest_position.max(position);
+
+                    if newline.is_some() {
+                        if !self.verify_on_completion {
+                            return task::Poll::Ready(Ok(Some(self.take_line())));
+                        }
+                        // A file can be truncated and regrown between reads. Verify
+                        // a split line once before emitting it, rather than rereading
+                        // the buffered prefix on every append.
+                        Pin::new(&mut self.reader)
+                            .start_seek(io::SeekFrom::Start(self.line_start))?;
+                        self.state = LineState::SeekingToVerify;
+                    }
+                }
+                LineState::SeekingToVerify => {
+                    ready!(Pin::new(&mut self.reader).poll_complete(cx))?;
+                    self.state = LineState::Verifying { matched: 0 };
+                }
+                LineState::Verifying { matched } => {
+                    let available = ready!(Pin::new(&mut self.reader).poll_fill_buf(cx))?;
+                    let len = available.len().min(self.buffer.len() - matched);
+                    if len == 0 || available[..len] != self.buffer[matched..matched + len] {
+                        Pin::new(&mut self.reader).start_seek(io::SeekFrom::Start(0))?;
+                        self.state = LineState::Restarting;
+                        continue;
+                    }
+
+                    Pin::new(&mut self.reader).consume(len);
+                    if matched + len == self.buffer.len() {
+                        return task::Poll::Ready(Ok(Some(self.take_line())));
+                    }
+                    self.state = LineState::Verifying {
+                        matched: matched + len,
+                    };
+                }
+                LineState::Restarting => {
+                    ready!(Pin::new(&mut self.reader).poll_complete(cx))?;
+                    self.line_start = 0;
+                    self.furthest_position = 0;
+                    self.buffer.clear();
+                    self.state = LineState::Reading;
+                    self.verify_on_completion = false;
+                }
+            }
+        }
+    }
+
+    fn take_line(&mut self) -> String {
+        self.state = LineState::Reading;
+        self.verify_on_completion = false;
+        self.line_start += self.buffer.len() as u64;
+        self.buffer.pop();
+        if self.buffer.last() == Some(&b'\r') {
+            self.buffer.pop();
+        }
+
+        String::from_utf8(std::mem::take(&mut self.buffer))
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
+}
 
 async fn new_linereader(path: impl AsRef<Path>, seek_pos: Option<u64>) -> io::Result<LineReader> {
     let path = path.as_ref();
@@ -22,25 +135,8 @@ async fn new_linereader(path: impl AsRef<Path>, seek_pos: Option<u64>) -> io::Re
     if let Some(pos) = seek_pos {
         reader.seek(io::SeekFrom::Start(pos)).await?;
     }
-    let reader = BufReader::new(reader).lines();
 
-    Ok(reader)
-}
-
-macro_rules! unwrap_or {
-    ($opt:expr, $or:expr) => {
-        if let Some(val) = $opt.into_iter().next() {
-            val
-        } else {
-            $or;
-        }
-    };
-}
-
-macro_rules! unwrap_or_continue {
-    ($opt:expr) => {
-        unwrap_or!($opt, continue)
-    };
+    Ok(LineReader::new(reader, seek_pos.unwrap_or(0)))
 }
 
 /// Line captured for a given source path.
@@ -77,7 +173,6 @@ impl Line {
 
 #[derive(Debug)]
 struct Inner {
-    reader_positions: HashMap<PathBuf, u64>,
     readers: HashMap<PathBuf, LineReader>,
     pending_readers: HashSet<PathBuf>,
 }
@@ -85,7 +180,6 @@ struct Inner {
 impl Inner {
     pub fn new() -> Self {
         Inner {
-            reader_positions: HashMap::new(),
             readers: HashMap::new(),
             pending_readers: HashSet::new(),
         }
@@ -108,10 +202,6 @@ impl Inner {
         self.readers.insert(path, reader)
     }
 
-    pub fn insert_reader_position(&mut self, path: PathBuf, pos: u64) -> Option<u64> {
-        self.reader_positions.insert(path, pos)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.readers.is_empty() && self.pending_readers.is_empty()
     }
@@ -119,6 +209,9 @@ impl Inner {
 
 pin_project! {
 /// Manages file watches, and can be polled to receive new lines.
+///
+/// Incomplete lines are held until a newline arrives. Invalid UTF-8 bytes
+/// in a complete line are replaced with U+FFFD.
 ///
 /// ## Streaming multiplexed lines
 ///
@@ -212,9 +305,7 @@ impl MuxedLines {
 
             let reader = new_linereader(&source, Some(size)).await?;
 
-            let inner_mut = &mut self.inner;
-            inner_mut.insert_reader_position(source.clone(), size);
-            let last = inner_mut.insert_reader(source.clone(), reader);
+            let last = self.inner.insert_reader(source.clone(), reader);
 
             // If this fails it's a bug
             assert!(last.is_none());
@@ -275,7 +366,7 @@ impl MuxedLines {
                 StreamState::ReadLines(paths, ref mut path_index) => {
                     if let Some(path) = paths.get(*path_index) {
                         if let Some(reader) = inner.readers.get_mut(path) {
-                            let res = ready!(Pin::new(reader).poll_next_line(cx));
+                            let res = ready!(reader.poll_next_line(cx));
 
                             match res {
                                 Ok(Some(line)) => {
@@ -451,7 +542,6 @@ fn poll_handle_event(
 
                             // Don't really care about old values, we got create
                             let _previous_reader = inner.insert_reader(path.clone(), reader);
-                            let _previous_pos = inner.insert_reader_position(path.clone(), 0);
                         }
                         state.path_index += 1;
                         Some(HandleEventAwaitState::Idle)
@@ -496,30 +586,25 @@ fn poll_handle_event(
                         let metadata_res = ready!(metadata_fut.as_mut().poll(cx));
                         if let Ok(metadata) = metadata_res {
                             let path = event.paths.get(state.path_index).expect("Got None Path");
-                            let maybe_pos = inner.reader_positions.get_mut(path);
-
                             let size = metadata.len();
 
-                            if let Some(pos) = maybe_pos {
-                                if size < *pos {
+                            if let Some(reader) = inner.readers.get_mut(path) {
+                                // Track both consumed bytes and observed sizes on the reader,
+                                // so restarting it also resets the file's size baseline.
+                                if size < reader.furthest_position {
                                     // rolled
-                                    *pos = 0;
-
                                     let reader_fut = Box::pin(new_linereader(path.clone(), None));
 
                                     Some(HandleEventAwaitState::NewLineReader(reader_fut))
                                 } else {
                                     // didn't roll, just update size
-                                    *pos = size;
+                                    reader.furthest_position = size;
 
                                     state.path_index += 1;
                                     Some(HandleEventAwaitState::Idle)
                                 }
                             } else {
                                 let _preset = inner.remove_pending(path);
-
-                                let _previous_pos =
-                                    inner.insert_reader_position(path.clone(), size);
 
                                 // A Modify without a Create, so we never got a reader
                                 let reader_fut = Box::pin(new_linereader(path.clone(), Some(size)));
@@ -574,6 +659,117 @@ mod tests {
     use tempfile::tempdir;
     use tokio::fs::File;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn waits_for_a_utf8_character_split_across_writes() {
+        use futures_util::future::poll_fn;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("split.log");
+        let mut writer = File::create(&path).await.unwrap();
+        writer.write_all(b"warn: \xe4").await.unwrap();
+        writer.sync_all().await.unwrap();
+
+        let mut reader = new_linereader(&path, None).await.unwrap();
+        let first = poll_fn(|cx| reader.poll_next_line(cx)).await.unwrap();
+        assert_eq!(first, None, "temporary EOF must leave the line pending");
+
+        writer.write_all(b"\xb8\xad\r").await.unwrap();
+        writer.sync_all().await.unwrap();
+        let second = poll_fn(|cx| reader.poll_next_line(cx)).await.unwrap();
+        assert_eq!(second, None, "complete UTF-8 must still wait for a newline");
+
+        writer.write_all(b"\n").await.unwrap();
+        writer.sync_all().await.unwrap();
+        let complete = poll_fn(|cx| reader.poll_next_line(cx)).await.unwrap();
+        assert_eq!(complete.as_deref(), Some("warn: 中"));
+    }
+
+    #[tokio::test]
+    async fn replaces_invalid_utf8_and_keeps_reading() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("malformed.log");
+        tokio::fs::write(&path, b"warn: \xff still a warning\r\nnext line\n")
+            .await
+            .unwrap();
+
+        let mut lines = MuxedLines::new().unwrap();
+        lines.add_file_from_start(&path).await.unwrap();
+
+        let malformed = read_line(&mut lines).await;
+        assert_eq!(malformed.line(), "warn: � still a warning");
+        let next = read_line(&mut lines).await;
+        assert_eq!(next.line(), "next line");
+    }
+
+    #[tokio::test]
+    async fn truncating_a_file_discards_its_initial_partial_line() {
+        use tokio::time::timeout;
+
+        for (original, replacement) in [
+            ("unfinished line before the file was truncated", "new line"),
+            ("old partial", "new header and suffix"),
+            ("old\nleft", "replacement"),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("copytruncate.log");
+            tokio::fs::write(&path, original).await.unwrap();
+
+            let mut lines = MuxedLines::new().unwrap();
+            lines.add_file_from_start(&path).await.unwrap();
+            if let Some((complete, _)) = original.split_once('\n') {
+                assert_eq!(read_line(&mut lines).await.line(), complete);
+            }
+            assert!(timeout(Duration::from_millis(500), lines.next_line())
+                .await
+                .is_err());
+
+            // Rewrite the same file before polling the queued watcher events.
+            tokio::fs::write(&path, format!("{replacement}\n"))
+                .await
+                .unwrap();
+            assert_eq!(read_line(&mut lines).await.line(), replacement);
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_emit_the_same_line_twice_after_verification_restarts() {
+        use futures_util::future::poll_fn;
+        use notify::event::{DataChange, ModifyKind};
+        use tokio::time::timeout;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rewritten.log");
+        tokio::fs::write(&path, b"new\n").await.unwrap();
+
+        let mut lines = MuxedLines::new().unwrap();
+        let source = lines.add_file(&path).await.unwrap();
+
+        // Prepare the state in which a shorter replacement becomes visible
+        // after a read starts verifying a line from the previous file contents.
+        let mut reader = new_linereader(&source, None).await.unwrap();
+        reader.buffer = b"old and much longer\n".to_vec();
+        reader.furthest_position = reader.buffer.len() as u64;
+        reader.state = LineState::Verifying { matched: 0 };
+        lines.inner.insert_reader(source.clone(), reader);
+        lines.stream_state = StreamState::ReadLines(vec![source.clone()], 0);
+        assert_eq!(read_line(&mut lines).await.line(), "new");
+
+        // The notification can arrive after the verification has already
+        // handled the same truncation.
+        let mut event = notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(source.clone());
+        let mut event_state = HandleEventState::new();
+        poll_fn(|cx| poll_handle_event(&mut lines.inner, &mut event, &mut event_state, cx))
+            .await
+            .unwrap();
+        lines.stream_state = StreamState::ReadLines(vec![source], 0);
+        assert!(timeout(Duration::from_millis(100), lines.next_line())
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn test_is_send() {
@@ -635,19 +831,13 @@ mod tests {
         assert!(inner
             .insert_reader(source_path.clone(), linereader)
             .is_none());
-        assert!(inner
-            .insert_reader_position(source_path.clone(), 0)
-            .is_none());
         assert!(inner.remove_pending(&source_path));
 
         let linereader = new_linereader(&source_path, Some(3)).await.unwrap();
         assert!(inner
             .insert_reader(source_path.clone(), linereader)
             .is_some());
-        assert_eq!(
-            inner.insert_reader_position(source_path.clone(), 3),
-            Some(0)
-        );
+        assert_eq!(inner.readers[&source_path].furthest_position, 3);
     }
 
     #[tokio::test]
@@ -883,6 +1073,13 @@ mod tests {
                 .contains("missing_file1.txt"));
             assert_eq!(line1.line(), "baz");
         }
+
+        // Rotation must discard the old file's unfinished line.
+        _file1.write_all(b"unfinished \xe4").await.unwrap();
+        _file1.sync_all().await.unwrap();
+        assert!(timeout(Duration::from_millis(100), lines.next())
+            .await
+            .is_err());
 
         // Reset cursor
         _file1.seek(io::SeekFrom::Start(0)).await.unwrap();
